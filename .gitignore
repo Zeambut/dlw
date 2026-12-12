@@ -1,0 +1,17 @@
+# Rust / Cargo build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Release binaries & distribution archives (upload via GitHub Releases instead)
+/dist/
+/tools/fxc-shim.exe
+/assets/dlw_payload.bin.gz
+DLW.exe
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

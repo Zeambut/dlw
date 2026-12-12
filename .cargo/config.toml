@@ -1,0 +1,4 @@
+[env]
+RC = "llvm-rc"
+GPUI_FXC_PATH = { value = "tools/fxc-shim.exe", relative = true }
+
