@@ -147,6 +147,9 @@ impl DlwAppView {
             cx.background_executor()
                 .timer(Duration::from_millis(800))
                 .await;
+            if windows_desktop::is_manager_hidden() {
+                continue;
+            }
             let alive = this
                 .update(cx, |_view, cx| {
                     cx.notify();

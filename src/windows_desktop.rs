@@ -750,12 +750,21 @@ pub fn reveal_in_explorer(source: &str) {
     }
 }
 
+static MANAGER_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_manager_hidden() -> bool {
+    MANAGER_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Hides the DLW dashboard window to the System Tray (removes it from Taskbar & Alt+Tab).
 pub fn hide_manager_window() {
+    use windows::Win32::Graphics::Gdi::ValidateRect;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE};
+    MANAGER_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         if let Ok(hwnd) = FindWindowW(None, w!("DLW - Desktop Live Wallpaper")) {
             if !hwnd.0.is_null() {
+                let _ = ValidateRect(Some(hwnd), None);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -767,6 +776,7 @@ pub fn show_manager_window() {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
+    MANAGER_HIDDEN.store(false, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         if let Ok(hwnd) = FindWindowW(None, w!("DLW - Desktop Live Wallpaper")) {
             if !hwnd.0.is_null() {
