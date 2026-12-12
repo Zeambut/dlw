@@ -756,11 +756,36 @@ pub fn is_manager_hidden() -> bool {
     MANAGER_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Opts DLW out of Windows 11 automatic background EcoQoS CPU downclocking when the
+/// dashboard window is hidden to System Tray. On hybrid Intel/AMD CPUs, automatic EcoQoS
+/// pins the live wallpaper engine onto heavily throttled E-cores, inflating Task Manager CPU%.
+pub fn disable_background_eco_throttling() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    unsafe {
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &mut state as *mut _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 /// Hides the DLW dashboard window to the System Tray (removes it from Taskbar & Alt+Tab).
 pub fn hide_manager_window() {
     use windows::Win32::Graphics::Gdi::ValidateRect;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE};
     MANAGER_HIDDEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    disable_background_eco_throttling();
     unsafe {
         if let Ok(hwnd) = FindWindowW(None, w!("DLW - Desktop Live Wallpaper")) {
             if !hwnd.0.is_null() {

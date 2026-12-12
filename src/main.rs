@@ -72,6 +72,8 @@ fn main() {
         return;
     };
 
+    windows_desktop::disable_background_eco_throttling();
+
     let config = storage::load_config();
     let engine = Arc::new(Mutex::new(WallpaperEngine::new(config)));
 

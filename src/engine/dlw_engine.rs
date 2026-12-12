@@ -14,7 +14,7 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, BSTR};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -505,7 +505,7 @@ impl DlwEngine {
                     }
 
                     // Auto-Resize on resolution / DPI / monitor hotplug change
-                    if display_changed || last_resize_check.elapsed() >= Duration::from_millis(600) {
+                    if display_changed || last_resize_check.elapsed() >= Duration::from_millis(2500) {
                         last_resize_check = Instant::now();
                         let new_rect = resolve_target_rect(monitor_target);
                         if new_rect != last_rect && new_rect.2 > 0 && new_rect.3 > 0 {
@@ -561,9 +561,20 @@ impl DlwEngine {
                             }
                         }
 
-                        // Zero-copy VRAM transfer: renders only on genuinely new video PTS OR Customize change!
+                        // Zero-copy VRAM transfer: strictly check hr == S_OK (ignore S_FALSE!)
+                        // because windows-rs treats S_FALSE as Ok(0), which otherwise triggers
+                        // redundant 4K TransferVideoFrame + Present calls on non-frame ticks.
                         let tick_pts = if !paused {
-                            media_engine.OnVideoStreamTick().ok()
+                            let mut pts: i64 = 0;
+                            let hr = (media_engine.vtable().OnVideoStreamTick)(
+                                media_engine.as_raw(),
+                                &mut pts,
+                            );
+                            if hr == S_OK {
+                                Some(pts)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -638,12 +649,12 @@ impl DlwEngine {
                                 std::thread::sleep(Duration::from_millis(50));
                             } else {
                                 let elapsed = frame_start.elapsed();
-                                if elapsed < Duration::from_millis(12) {
-                                    std::thread::sleep(Duration::from_millis(12) - elapsed);
+                                if elapsed < Duration::from_millis(15) {
+                                    std::thread::sleep(Duration::from_millis(15) - elapsed);
                                 }
                             }
                         } else {
-                            std::thread::sleep(Duration::from_millis(12));
+                            std::thread::sleep(Duration::from_millis(16));
                         }
                     }
                 }
