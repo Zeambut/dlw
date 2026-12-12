@@ -2,6 +2,20 @@
 
 Alternatif **Lively Wallpaper** ringan dan native untuk Windows, dibangun dengan **Rust** + **GPUI** (Zed's GPU-accelerated UI framework), tanpa FFmpeg dan tanpa WebView2.
 
+![DLW Library](assets/screenshots/library.jpg)
+
+## Performa Ringan (4K 2160p Live Wallpaper)
+
+![DLW Task Manager Performance](assets/screenshots/taskmanager.png)
+
+## Cuplikan Tampilan
+
+| Effects & Display | Preferences |
+| --- | --- |
+| ![Effects & Display](assets/screenshots/effects.png) | ![Preferences](assets/screenshots/preferences.png) |
+
+![4K Desktop Preview](assets/screenshots/desktop_preview.jpg)
+
 ## Fitur Utama
 
 - **Desktop Integration (`Progman` / `WorkerW`)**: Render wallpaper langsung di belakang ikon desktop Windows (mendukung Windows 10 & Windows 11 termasuk 24H2+).
