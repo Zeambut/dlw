@@ -93,6 +93,31 @@ fn path_to_file_url(path: &str) -> String {
     format!("file:///{encoded}")
 }
 
+fn dwm_flush_or_sleep() {
+    use std::sync::OnceLock;
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+
+    type DwmFlushFn = unsafe extern "system" fn() -> i32;
+    static DWM_FLUSH: OnceLock<Option<DwmFlushFn>> = OnceLock::new();
+
+    let f = *DWM_FLUSH.get_or_init(|| unsafe {
+        let hmod = GetModuleHandleW(w!("dwmapi.dll"))
+            .or_else(|_| LoadLibraryW(w!("dwmapi.dll")))
+            .ok()?;
+        let proc = GetProcAddress(hmod, s!("DwmFlush"))?;
+        Some(std::mem::transmute::<_, DwmFlushFn>(proc))
+    });
+
+    if let Some(flush) = f {
+        let hr = unsafe { flush() };
+        if hr >= 0 {
+            return;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(8));
+}
+
 fn compute_rects(
     scaling: ScalingMode,
     vid_w: u32,
@@ -293,7 +318,7 @@ impl DlwEngine {
                                 Quality: 0,
                             },
                             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                            BufferCount: 2,
+                            BufferCount: 3,
                             Scaling: DXGI_SCALING_STRETCH,
                             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -395,6 +420,8 @@ impl DlwEngine {
                 let mut force_redraw = false;
                 let mut vid_w = 0u32;
                 let mut vid_h = 0u32;
+                let mut duration_secs: f64 = 0.0;
+                let mut last_loop_wrap = Instant::now();
                 let mut last_resize_check = Instant::now();
                 let mut last_frame_at = Instant::now();
                 let mut last_recover_at = Instant::now();
@@ -539,26 +566,55 @@ impl DlwEngine {
                         if vid_w == 0 && ready {
                             let _ = media_engine
                                 .GetNativeVideoSize(Some(&mut vid_w), Some(&mut vid_h));
+                            let d = media_engine.GetDuration();
+                            if d.is_finite() && d > 0.5 {
+                                duration_secs = d;
+                            }
                             if !paused && media_engine.IsPaused().as_bool() {
                                 let _ = media_engine.Play();
                             }
+                        } else if duration_secs <= 0.5 && ready {
+                            let d = media_engine.GetDuration();
+                            if d.is_finite() && d > 0.5 {
+                                duration_secs = d;
+                            }
                         }
 
-                        // Self-healing playback watchdog (only when not paused, with safe 4s cooldown
-                        // and NO mid-stream SetCurrentTime seek that would cause 4K keyframe stutter)
-                        if !paused && ready && last_recover_at.elapsed() >= Duration::from_secs(4) {
-                            if media_engine.IsEnded().as_bool() {
-                                last_recover_at = Instant::now();
-                                last_frame_at = Instant::now();
+                        // Seamless pre-EOF loop wrap: seek back to 0.0 just before EOF while the
+                        // DXVA decoder pipeline is still hot, avoiding MF's 200-400ms EOF drain stall.
+                        if !paused
+                            && ready
+                            && duration_secs > 1.2
+                            && last_loop_wrap.elapsed() >= Duration::from_millis(500)
+                        {
+                            let cur = media_engine.GetCurrentTime();
+                            if cur.is_finite() && cur >= duration_secs - 0.08 {
+                                last_loop_wrap = Instant::now();
+                                last_pts = None;
                                 let _ = media_engine.SetCurrentTime(0.0);
-                                let _ = media_engine.Play();
-                            } else if media_engine.IsPaused().as_bool()
-                                || last_frame_at.elapsed() >= Duration::from_secs(3)
-                            {
-                                last_recover_at = Instant::now();
-                                last_frame_at = Instant::now();
-                                let _ = media_engine.Play();
+                                if media_engine.IsPaused().as_bool() {
+                                    let _ = media_engine.Play();
+                                }
                             }
+                        }
+
+                        // Instant recovery if clip reached Ended despite pre-wrap
+                        if !paused && ready && media_engine.IsEnded().as_bool() {
+                            last_loop_wrap = Instant::now();
+                            last_recover_at = Instant::now();
+                            last_frame_at = Instant::now();
+                            last_pts = None;
+                            let _ = media_engine.SetCurrentTime(0.0);
+                            let _ = media_engine.Play();
+                        } else if !paused
+                            && ready
+                            && last_recover_at.elapsed() >= Duration::from_secs(4)
+                            && (media_engine.IsPaused().as_bool()
+                                || last_frame_at.elapsed() >= Duration::from_secs(3))
+                        {
+                            last_recover_at = Instant::now();
+                            last_frame_at = Instant::now();
+                            let _ = media_engine.Play();
                         }
 
                         // Zero-copy VRAM transfer: strictly check hr == S_OK (ignore S_FALSE!)
@@ -647,14 +703,13 @@ impl DlwEngine {
                             if occluded {
                                 // Desktop is covered by a maximized/fullscreen window: prevent DXGI busy-spin
                                 std::thread::sleep(Duration::from_millis(50));
-                            } else {
-                                let elapsed = frame_start.elapsed();
-                                if elapsed < Duration::from_millis(15) {
-                                    std::thread::sleep(Duration::from_millis(15) - elapsed);
-                                }
+                            } else if frame_start.elapsed() < Duration::from_millis(4) {
+                                // Present(1, 0) returned early (non-blocking flip): sync cleanly to DWM VSync
+                                dwm_flush_or_sleep();
                             }
                         } else {
-                            std::thread::sleep(Duration::from_millis(16));
+                            // No new video frame yet: wait for exact next DWM VSync (0% CPU, zero timer overshoot)
+                            dwm_flush_or_sleep();
                         }
                     }
                 }
