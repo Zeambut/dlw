@@ -181,6 +181,16 @@ fn compute_rects(
     }
 }
 
+fn is_dxgi_device_lost(hr: i32) -> bool {
+    matches!(
+        hr as u32,
+        0x887A_0005 // DXGI_ERROR_DEVICE_REMOVED
+        | 0x887A_0006 // DXGI_ERROR_DEVICE_HUNG
+        | 0x887A_0007 // DXGI_ERROR_DEVICE_RESET
+        | 0x887A_0020 // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
 impl DlwEngine {
     pub fn start(
         video_path: String,
@@ -228,13 +238,24 @@ impl DlwEngine {
                 let can_play = Arc::new(AtomicBool::new(false));
                 let has_error = Arc::new(AtomicBool::new(false));
 
-                let init_pipeline = || -> Result<(
+                let mut cur_muted = muted;
+                let mut cur_volume = volume;
+
+                let init_pipeline = |cur_w: i32,
+                                     cur_h: i32,
+                                     p_muted: bool,
+                                     p_volume: u8,
+                                     p_speed: f32,
+                                     resume_secs: Option<f64>|
+                 -> Result<(
                     ID3D11Device,
                     ID3D11DeviceContext,
                     IDXGISwapChain1,
                     IMFMediaEngine,
                     Option<ColorGradePass>,
                 )> {
+                    can_play.store(false, Ordering::Release);
+                    has_error.store(false, Ordering::Release);
                     unsafe {
                         // 1. Create hardware D3D11 device with Video + BGRA support
                         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -278,14 +299,14 @@ impl DlwEngine {
                             dxgi_mgr.ok_or_else(|| anyhow!("MFCreateDXGIDeviceManager null"))?;
                         dxgi_mgr.ResetDevice(&device, reset_token)?;
 
-                        // 3. Create Flip-Discard DXGI SwapChain directly on the WorkerW host HWND
+                        // 3. Create Flip-Discard DXGI SwapChain directly on the desktop host HWND
                         let dxgi_device: IDXGIDevice = device.cast()?;
                         let adapter = dxgi_device.GetAdapter()?;
                         let factory: IDXGIFactory2 = adapter.GetParent()?;
 
                         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                            Width: width.max(1) as u32,
-                            Height: height.max(1) as u32,
+                            Width: cur_w.max(1) as u32,
+                            Height: cur_h.max(1) as u32,
                             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                             Stereo: false.into(),
                             SampleDesc: DXGI_SAMPLE_DESC {
@@ -335,15 +356,20 @@ impl DlwEngine {
                         let media_engine = class_factory.CreateInstance(0, &attrs)?;
 
                         let _ = media_engine.SetLoop(true);
-                        let _ = media_engine.SetMuted(muted);
-                        let _ = media_engine.SetVolume((volume as f64 / 100.0).clamp(0.0, 1.0));
-                        let init_rate = initial_custom.playback_speed.clamp(0.25, 2.0) as f64;
+                        let _ = media_engine.SetMuted(p_muted);
+                        let _ = media_engine.SetVolume((p_volume as f64 / 100.0).clamp(0.0, 1.0));
+                        let init_rate = p_speed.clamp(0.25, 2.0) as f64;
                         let _ = media_engine.SetDefaultPlaybackRate(init_rate);
                         let _ = media_engine.SetPlaybackRate(init_rate);
 
                         let url = path_to_file_url(&video_path);
                         media_engine.SetSource(&BSTR::from(&url))?;
                         let _ = media_engine.Load();
+                        if let Some(secs) = resume_secs {
+                            if secs.is_finite() && secs > 0.1 {
+                                let _ = media_engine.SetCurrentTime(secs);
+                            }
+                        }
                         let _ = media_engine.Play();
 
                         // Briefly probe up to 1.8s so unsupported codecs (e.g. AV1 without MS extension)
@@ -371,8 +397,20 @@ impl DlwEngine {
                     }
                 };
 
-                let (device, device_ctx, swap_chain, media_engine, mut grade_pass) =
-                    match init_pipeline() {
+                let (
+                    mut device,
+                    mut device_ctx,
+                    mut swap_chain,
+                    mut media_engine,
+                    mut grade_pass,
+                ) = match init_pipeline(
+                    width,
+                    height,
+                    cur_muted,
+                    cur_volume,
+                    initial_custom.playback_speed,
+                    None,
+                ) {
                         Ok(v) => {
                             let _ = ready_tx.send(Ok(()));
                             v
@@ -398,6 +436,8 @@ impl DlwEngine {
                 let mut last_resize_check = Instant::now();
                 let mut last_frame_at = Instant::now();
                 let mut last_recover_at = Instant::now();
+                let mut last_device_rebuild_at = Instant::now() - Duration::from_secs(10);
+                let mut transfer_failures: u32 = 0;
                 let mut last_pts: Option<i64> = None;
                 let border = MFARGB {
                     rgbBlue: 0,
@@ -424,13 +464,19 @@ impl DlwEngine {
                                     }
                                 }
                             }
-                            DlwEngineCmd::SetMuted(m) => unsafe {
-                                let _ = media_engine.SetMuted(m);
-                            },
-                            DlwEngineCmd::SetVolume(vol) => unsafe {
-                                let _ =
-                                    media_engine.SetVolume((vol as f64 / 100.0).clamp(0.0, 1.0));
-                            },
+                            DlwEngineCmd::SetMuted(m) => {
+                                cur_muted = m;
+                                unsafe {
+                                    let _ = media_engine.SetMuted(m);
+                                }
+                            }
+                            DlwEngineCmd::SetVolume(vol) => {
+                                cur_volume = vol;
+                                unsafe {
+                                    let _ =
+                                        media_engine.SetVolume((vol as f64 / 100.0).clamp(0.0, 1.0));
+                                }
+                            }
                             DlwEngineCmd::UpdateCustom(c) => {
                                 let was_grading = ColorGradePass::is_grading_active(&custom);
                                 let old_speed = custom.playback_speed;
@@ -587,6 +633,8 @@ impl DlwEngine {
                             let frame_start = Instant::now();
                             force_redraw = false;
                             let mut occluded = false;
+                            let mut device_lost = has_error.load(Ordering::Acquire);
+                            let mut frame_ok = false;
                             if let Ok(backbuffer) = swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
                                 let (src_rect, dst_rect) =
                                     compute_rects(custom.scaling, vid_w, vid_h, width, height);
@@ -622,10 +670,15 @@ impl DlwEngine {
                                                     .is_ok()
                                                 {
                                                     let hr = swap_chain.Present(1, DXGI_PRESENT(0));
-                                                    occluded = hr.0 == 0x087A_0001u32 as i32;
-                                                    if has_new_frame {
-                                                        last_pts = tick_pts;
-                                                        last_frame_at = Instant::now();
+                                                    if is_dxgi_device_lost(hr.0) {
+                                                        device_lost = true;
+                                                    } else {
+                                                        frame_ok = true;
+                                                        occluded = hr.0 == 0x087A_0001u32 as i32;
+                                                        if has_new_frame {
+                                                            last_pts = tick_pts;
+                                                            last_frame_at = Instant::now();
+                                                        }
                                                     }
                                                 }
                                             }
@@ -641,12 +694,78 @@ impl DlwEngine {
                                     .is_ok()
                                 {
                                     let hr = swap_chain.Present(1, DXGI_PRESENT(0));
-                                    occluded = hr.0 == 0x087A_0001u32 as i32;
-                                    if has_new_frame {
-                                        last_pts = tick_pts;
-                                        last_frame_at = Instant::now();
+                                    if is_dxgi_device_lost(hr.0) {
+                                        device_lost = true;
+                                    } else {
+                                        frame_ok = true;
+                                        occluded = hr.0 == 0x087A_0001u32 as i32;
+                                        if has_new_frame {
+                                            last_pts = tick_pts;
+                                            last_frame_at = Instant::now();
+                                        }
                                     }
                                 }
+                            } else if device.GetDeviceRemovedReason().is_err() {
+                                device_lost = true;
+                            }
+
+                            if frame_ok {
+                                transfer_failures = 0;
+                            } else if !paused && has_new_frame {
+                                transfer_failures = transfer_failures.saturating_add(1);
+                                if transfer_failures >= 15 || device.GetDeviceRemovedReason().is_err() {
+                                    device_lost = true;
+                                }
+                            }
+
+                            // Automatic Dual-GPU / Optimus / TDR DXGI device-lost recovery
+                            if device_lost
+                                && last_device_rebuild_at.elapsed() >= Duration::from_secs(2)
+                            {
+                                last_device_rebuild_at = Instant::now();
+                                transfer_failures = 0;
+                                let resume_pos = {
+                                    let t = media_engine.GetCurrentTime();
+                                    if t.is_finite() && t > 0.1 {
+                                        Some(t)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                log::warn!("DXGI device lost or MF reset detected; rebuilding D3D11/MediaEngine pipeline");
+                                let _ = media_engine.Shutdown();
+                                std::thread::sleep(Duration::from_millis(350));
+                                let _ = ensure_desktop_host_attached(hwnd, monitor_target);
+                                if let Ok((
+                                    new_dev,
+                                    new_ctx,
+                                    new_sc,
+                                    new_me,
+                                    new_gp,
+                                )) = init_pipeline(
+                                    width,
+                                    height,
+                                    cur_muted,
+                                    cur_volume,
+                                    custom.playback_speed,
+                                    resume_pos,
+                                ) {
+                                    grade_pass = new_gp;
+                                    media_engine = new_me;
+                                    swap_chain = new_sc;
+                                    device_ctx = new_ctx;
+                                    device = new_dev;
+                                    vid_w = 0;
+                                    vid_h = 0;
+                                    last_pts = None;
+                                    force_redraw = true;
+                                    last_frame_at = Instant::now();
+                                    last_recover_at = Instant::now();
+                                    if paused {
+                                        let _ = media_engine.Pause();
+                                    }
+                                }
+                                continue;
                             }
                             if occluded {
                                 // Desktop is covered by a maximized/fullscreen window: prevent DXGI busy-spin

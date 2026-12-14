@@ -24,12 +24,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
     GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetParent,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, RegisterClassW, SendMessageTimeoutW, SetParent, SetWindowLongW, SetWindowPos,
-    ShowWindow, GWL_STYLE, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WINDOW_EX_STYLE,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, RegisterClassW, SendMessageTimeoutW, SetParent, SetWindowLongW,
+    SetWindowPos, ShowWindow, GWL_STYLE, GW_HWNDPREV, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 static REGISTER_CLASS: Once = Once::new();
@@ -283,31 +284,66 @@ pub fn is_any_pause_app_running(rules: &[String]) -> bool {
     }
 }
 
-pub fn find_or_spawn_workerw() -> Result<HWND> {
+#[derive(Debug, Clone, Copy)]
+enum DesktopHostTarget {
+    /// Windows 11 24H2/25H2/26H2+ Raised Desktop: SHELLDLL_DefView and WorkerW are both
+    /// direct children of Progman. Host window must be parented directly to Progman and
+    /// Z-ordered right below SHELLDLL_DefView (and above child WorkerW) so Explorer
+    /// refreshes never cover or hide it.
+    RaisedProgman {
+        progman: HWND,
+        defview: HWND,
+        child_workerw: Option<HWND>,
+    },
+    /// Classic Windows 10 / Windows 11 21H2-23H2: top-level sibling WorkerW behind DefView.
+    ClassicWorkerW(HWND),
+}
+
+fn resolve_desktop_host_target(spawn_if_needed: bool) -> Result<DesktopHostTarget> {
     unsafe {
         let progman = FindWindowW(w!("Progman"), None)
             .map_err(|e| anyhow!("Failed to find Progman window: {e}"))?;
 
-        let mut _result: usize = 0;
-        let _ = SendMessageTimeoutW(
-            progman,
-            0x052C,
-            WPARAM(0xD),
-            LPARAM(0x1),
-            SMTO_NORMAL,
-            1000,
-            Some(&mut _result),
-        );
-        let _ = SendMessageTimeoutW(
-            progman,
-            0x052C,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_NORMAL,
-            1000,
-            Some(&mut _result),
-        );
+        if spawn_if_needed {
+            let mut _result: usize = 0;
+            let _ = SendMessageTimeoutW(
+                progman,
+                0x052C,
+                WPARAM(0xD),
+                LPARAM(0x1),
+                SMTO_NORMAL,
+                1000,
+                Some(&mut _result),
+            );
+            let _ = SendMessageTimeoutW(
+                progman,
+                0x052C,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                1000,
+                Some(&mut _result),
+            );
+        }
 
+        // 1. Detect Windows 11 24H2/25H2/26H2+ Raised Desktop layout first:
+        //    SHELLDLL_DefView AND WorkerW are both direct children of Progman.
+        if let Ok(defview) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) {
+            if !defview.0.is_null() {
+                let child_workerw = FindWindowExW(Some(progman), None, w!("WorkerW"), None)
+                    .ok()
+                    .filter(|w| !w.0.is_null());
+                if child_workerw.is_some() {
+                    return Ok(DesktopHostTarget::RaisedProgman {
+                        progman,
+                        defview,
+                        child_workerw,
+                    });
+                }
+            }
+        }
+
+        // 2. Classic Windows 10 / Windows 11 21H2-23H2: top-level WorkerW sibling behind DefView
         let mut workerw = HWND::default();
         let workerw_ptr = &mut workerw as *mut HWND;
 
@@ -331,16 +367,29 @@ pub fn find_or_spawn_workerw() -> Result<HWND> {
         let _ = EnumWindows(Some(enum_windows_proc), LPARAM(workerw_ptr as isize));
 
         if !workerw.0.is_null() {
-            return Ok(workerw);
+            return Ok(DesktopHostTarget::ClassicWorkerW(workerw));
         }
 
-        if let Ok(child_worker) = FindWindowExW(Some(progman), None, w!("WorkerW"), None) {
-            if !child_worker.0.is_null() {
-                return Ok(child_worker);
+        // 3. Fallback: if DefView is still a child of Progman without a sibling WorkerW,
+        //    use RaisedProgman placement so icons stay above the wallpaper.
+        if let Ok(defview) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) {
+            if !defview.0.is_null() {
+                return Ok(DesktopHostTarget::RaisedProgman {
+                    progman,
+                    defview,
+                    child_workerw: None,
+                });
             }
         }
 
-        Ok(progman)
+        Ok(DesktopHostTarget::ClassicWorkerW(progman))
+    }
+}
+
+pub fn find_or_spawn_workerw() -> Result<HWND> {
+    match resolve_desktop_host_target(true)? {
+        DesktopHostTarget::RaisedProgman { progman, .. } => Ok(progman),
+        DesktopHostTarget::ClassicWorkerW(workerw) => Ok(workerw),
     }
 }
 
@@ -448,48 +497,79 @@ pub fn create_screensaver_overlay(title: &str) -> Result<(HWND, i32, i32)> {
     }
 }
 
-fn find_current_workerw_no_spawn() -> Option<HWND> {
+fn apply_desktop_target(
+    hwnd: HWND,
+    target: DesktopHostTarget,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
     unsafe {
-        let mut workerw = HWND::default();
-        let workerw_ptr = &mut workerw as *mut HWND;
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let new_style = (style & !WS_POPUP.0)
+            | WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_CLIPSIBLINGS.0
+            | WS_CLIPCHILDREN.0;
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
 
-        extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            unsafe {
-                if let Ok(defview) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) {
-                    if !defview.0.is_null() {
-                        if let Ok(w) = FindWindowExW(None, Some(hwnd), w!("WorkerW"), None) {
-                            if !w.0.is_null() {
-                                *(lparam.0 as *mut HWND) = w;
-                                return BOOL(0);
-                            }
-                        }
+        match target {
+            DesktopHostTarget::RaisedProgman {
+                progman,
+                defview,
+                child_workerw,
+            } => {
+                if GetParent(hwnd).unwrap_or_default() != progman {
+                    let _ = SetParent(hwnd, Some(progman));
+                }
+                // Place directly behind SHELLDLL_DefView (icons on top) and in front of
+                // Explorer's static wallpaper WorkerW.
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(defview),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                if let Some(cw) = child_workerw {
+                    if cw != hwnd {
+                        let _ = SetWindowPos(
+                            cw,
+                            Some(hwnd),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
                     }
                 }
-                BOOL(1)
             }
-        }
-
-        let _ = EnumWindows(Some(enum_proc), LPARAM(workerw_ptr as isize));
-        if !workerw.0.is_null() {
-            return Some(workerw);
-        }
-        if let Ok(progman) = FindWindowW(w!("Progman"), None) {
-            if !progman.0.is_null() {
-                if let Ok(child_w) = FindWindowExW(Some(progman), None, w!("WorkerW"), None) {
-                    if !child_w.0.is_null() {
-                        return Some(child_w);
-                    }
+            DesktopHostTarget::ClassicWorkerW(workerw) => {
+                if GetParent(hwnd).unwrap_or_default() != workerw {
+                    let _ = SetParent(hwnd, Some(workerw));
                 }
-                return Some(progman);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
             }
         }
-        None
+        let _ = ShowWindow(hwnd, SW_SHOW);
     }
 }
 
-/// Self-healing desktop watchdog: verifies `hwnd` is still visibly attached to the active
-/// Windows `WorkerW` behind desktop icons. If Windows 11 recreated/hid `WorkerW` (e.g. after
-/// lock/unlock, sleep/wake, Explorer restart, or display reset), re-attaches automatically.
+/// Self-healing desktop watchdog: verifies `hwnd` is still visibly attached and correctly
+/// Z-ordered behind desktop icons on both Classic WorkerW (Win10/Win11 23H2) and Raised
+/// Progman (Win11 24H2/25H2/26H2+). Re-attaches automatically if Explorer refreshes or resets.
 pub fn ensure_desktop_host_attached(hwnd: HWND, target: MonitorTarget) -> bool {
     unsafe {
         let cur_parent = GetParent(hwnd).unwrap_or_default();
@@ -497,18 +577,26 @@ pub fn ensure_desktop_host_attached(hwnd: HWND, target: MonitorTarget) -> bool {
             && IsWindow(Some(cur_parent)).as_bool()
             && IsWindowVisible(cur_parent).as_bool();
         let host_vis = IsWindowVisible(hwnd).as_bool();
-        let active_workerw = find_current_workerw_no_spawn();
-        let matches_workerw = active_workerw
-            .map(|w| w == cur_parent)
-            .unwrap_or(false);
 
-        if parent_ok && host_vis && matches_workerw {
-            return false;
+        if let Ok(active_target) = resolve_desktop_host_target(false) {
+            let healthy = match active_target {
+                DesktopHostTarget::RaisedProgman {
+                    progman, defview, ..
+                } => {
+                    let prev = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+                    parent_ok && host_vis && cur_parent == progman && prev == defview
+                }
+                DesktopHostTarget::ClassicWorkerW(workerw) => {
+                    parent_ok && host_vis && cur_parent == workerw
+                }
+            };
+            if healthy {
+                return false;
+            }
         }
 
         let (x, y, w, h) = resolve_target_rect(target);
         if attach_window_to_desktop(hwnd, x, y, w, h).is_ok() {
-            let _ = ShowWindow(hwnd, SW_SHOW);
             return true;
         }
         false
@@ -522,25 +610,8 @@ pub fn attach_window_to_desktop(
     width: i32,
     height: i32,
 ) -> Result<()> {
-    let workerw = find_or_spawn_workerw()?;
-    unsafe {
-        let _ = SetParent(hwnd, Some(workerw));
-
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let new_style = (style & !WS_POPUP.0) | WS_CHILD.0 | WS_VISIBLE.0;
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
-
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            x,
-            y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
+    let target = resolve_desktop_host_target(true)?;
+    apply_desktop_target(hwnd, target, x, y, width, height);
     Ok(())
 }
 
