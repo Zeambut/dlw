@@ -1,8 +1,8 @@
 use crate::engine::d3d_shader::ColorGradePass;
 use crate::model::{MonitorTarget, ScalingMode, WallpaperCustomization};
 use crate::windows_desktop::{
-    create_desktop_host_window, destroy_host_window, resize_desktop_host_window,
-    resolve_target_rect,
+    create_desktop_host_window, destroy_host_window, ensure_desktop_host_attached,
+    resize_desktop_host_window, resolve_target_rect,
 };
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Sender};
@@ -504,9 +504,13 @@ impl DlwEngine {
                         }
                     }
 
-                    // Auto-Resize on resolution / DPI / monitor hotplug change
+                    // Auto-Resize & self-healing WorkerW re-attachment watchdog (handles Windows 11
+                    // lock/unlock, sleep/wake, Explorer refresh, and display hotplug cleanly)
                     if display_changed || last_resize_check.elapsed() >= Duration::from_millis(2500) {
                         last_resize_check = Instant::now();
+                        if ensure_desktop_host_attached(hwnd, monitor_target) {
+                            force_redraw = true;
+                        }
                         let new_rect = resolve_target_rect(monitor_target);
                         if new_rect != last_rect && new_rect.2 > 0 && new_rect.3 > 0 {
                             last_rect = resize_desktop_host_window(hwnd, monitor_target);

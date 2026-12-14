@@ -23,13 +23,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
-    GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, RegisterClassW,
-    SendMessageTimeoutW, SetParent, SetWindowLongW, SetWindowPos, ShowWindow, GWL_STYLE, HWND_TOP,
-    HWND_TOPMOST, SMTO_NORMAL, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetParent,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, RegisterClassW, SendMessageTimeoutW, SetParent, SetWindowLongW, SetWindowPos,
+    ShowWindow, GWL_STYLE, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WINDOW_EX_STYLE,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 static REGISTER_CLASS: Once = Once::new();
@@ -445,6 +445,73 @@ pub fn create_screensaver_overlay(title: &str) -> Result<(HWND, i32, i32)> {
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         Ok((hwnd, vw, vh))
+    }
+}
+
+fn find_current_workerw_no_spawn() -> Option<HWND> {
+    unsafe {
+        let mut workerw = HWND::default();
+        let workerw_ptr = &mut workerw as *mut HWND;
+
+        extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            unsafe {
+                if let Ok(defview) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) {
+                    if !defview.0.is_null() {
+                        if let Ok(w) = FindWindowExW(None, Some(hwnd), w!("WorkerW"), None) {
+                            if !w.0.is_null() {
+                                *(lparam.0 as *mut HWND) = w;
+                                return BOOL(0);
+                            }
+                        }
+                    }
+                }
+                BOOL(1)
+            }
+        }
+
+        let _ = EnumWindows(Some(enum_proc), LPARAM(workerw_ptr as isize));
+        if !workerw.0.is_null() {
+            return Some(workerw);
+        }
+        if let Ok(progman) = FindWindowW(w!("Progman"), None) {
+            if !progman.0.is_null() {
+                if let Ok(child_w) = FindWindowExW(Some(progman), None, w!("WorkerW"), None) {
+                    if !child_w.0.is_null() {
+                        return Some(child_w);
+                    }
+                }
+                return Some(progman);
+            }
+        }
+        None
+    }
+}
+
+/// Self-healing desktop watchdog: verifies `hwnd` is still visibly attached to the active
+/// Windows `WorkerW` behind desktop icons. If Windows 11 recreated/hid `WorkerW` (e.g. after
+/// lock/unlock, sleep/wake, Explorer restart, or display reset), re-attaches automatically.
+pub fn ensure_desktop_host_attached(hwnd: HWND, target: MonitorTarget) -> bool {
+    unsafe {
+        let cur_parent = GetParent(hwnd).unwrap_or_default();
+        let parent_ok = !cur_parent.0.is_null()
+            && IsWindow(Some(cur_parent)).as_bool()
+            && IsWindowVisible(cur_parent).as_bool();
+        let host_vis = IsWindowVisible(hwnd).as_bool();
+        let active_workerw = find_current_workerw_no_spawn();
+        let matches_workerw = active_workerw
+            .map(|w| w == cur_parent)
+            .unwrap_or(false);
+
+        if parent_ok && host_vis && matches_workerw {
+            return false;
+        }
+
+        let (x, y, w, h) = resolve_target_rect(target);
+        if attach_window_to_desktop(hwnd, x, y, w, h).is_ok() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            return true;
+        }
+        false
     }
 }
 
