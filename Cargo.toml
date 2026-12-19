@@ -1,6 +1,6 @@
 [package]
 name = "dlw"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 description = "DLW — Minimalist Desktop Live Video Wallpaper engine built with Rust and GPUI"

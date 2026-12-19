@@ -31,8 +31,8 @@ Alternatif **Lively Wallpaper** ringan dan native untuk Windows, dibangun dengan
 
 ## Instalasi (Windows)
 
-- **Installer (Disarankan):** Unduh dan jalankan `DLW-Setup-v0.2.0-windows-x64.exe` dari halaman Releases (mendukung pilihan folder install, shortcut Desktop & Start Menu, auto-start Windows, serta uninstall resmi lewat **Windows Settings → Installed Apps**).
-- **Portable:** Ekstrak `DLW-v0.2.0-windows-x64.zip` lalu jalankan `DLW.exe` langsung.
+- **Installer (Disarankan):** Unduh dan jalankan `DLW-Setup-v0.2.1-windows-x64.exe` dari halaman Releases (mendukung pilihan folder install, shortcut Desktop & Start Menu, auto-start Windows, serta uninstall resmi lewat **Windows Settings → Installed Apps**).
+- **Zip (Dengan Wizard Install/Uninstall):** Ekstrak `DLW-v0.2.1-windows-x64.zip` lalu jalankan `DLW-Setup.exe` (atau `DLW.exe` untuk portable).
 
 ## Prasyarat Build (Windows)
 

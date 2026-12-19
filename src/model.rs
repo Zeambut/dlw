@@ -246,7 +246,7 @@ impl Default for BehaviorConfig {
             minimize_to_tray: true,
             pause_on_battery: false,
             pause_on_lock: true,
-            pause_on_maximized: false,
+            pause_on_maximized: true,
             pause_on_rdp: true,
             pause_rules: vec!["Premiere.exe".into(), "blender.exe".into()],
             taskbar_style: TaskbarStyle::Default,

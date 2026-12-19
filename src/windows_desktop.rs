@@ -26,11 +26,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetParent,
     GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, RegisterClassW, SendMessageTimeoutW, SetParent, SetWindowLongW,
-    SetWindowPos, ShowWindow, GWL_STYLE, GW_HWNDPREV, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOP, HWND_TOPMOST,
+    SMTO_NORMAL, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 static REGISTER_CLASS: Once = Once::new();
@@ -193,6 +194,16 @@ pub fn is_on_battery() -> bool {
         let mut status = SYSTEM_POWER_STATUS::default();
         if GetSystemPowerStatus(&mut status).is_ok() {
             return status.ACLineStatus == 0;
+        }
+        false
+    }
+}
+
+pub fn is_battery_or_power_saver() -> bool {
+    unsafe {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut status).is_ok() {
+            return status.ACLineStatus == 0 || status.SystemStatusFlag == 1;
         }
         false
     }
@@ -758,6 +769,123 @@ pub fn is_foreground_maximized() -> bool {
             return false;
         }
         IsZoomed(fg).as_bool()
+    }
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    use std::sync::OnceLock;
+    type DwmGetWindowAttributeFn =
+        unsafe extern "system" fn(HWND, u32, *mut std::ffi::c_void, u32) -> i32;
+    const DWMWA_CLOAKED: u32 = 14;
+    static DWM_GET_ATTR: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
+
+    unsafe {
+        let Some(get_attr) = *DWM_GET_ATTR.get_or_init(|| {
+            let dwm = GetModuleHandleW(w!("dwmapi.dll")).ok()?;
+            let proc = GetProcAddress(dwm, s!("DwmGetWindowAttribute"))?;
+            Some(std::mem::transmute::<_, DwmGetWindowAttributeFn>(proc))
+        }) else {
+            return false;
+        };
+        let mut cloaked: u32 = 0;
+        let hr = get_attr(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        hr == 0 && cloaked != 0
+    }
+}
+
+/// Returns true if any visible, non-minimized, non-cloaked, non-tool top-level window
+/// in Z-order on the same monitor as `host_hwnd` is maximized or covers >= 95% of that monitor.
+pub fn is_host_monitor_covered(host_hwnd: HWND) -> bool {
+    struct CoverCtx {
+        host_hwnd: HWND,
+        desktop_hwnd: HWND,
+        host_mon: HMONITOR,
+        mon_rect: RECT,
+        mon_area: i64,
+        covered: bool,
+    }
+
+    unsafe extern "system" fn enum_cover_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut CoverCtx);
+            if hwnd.0.is_null()
+                || hwnd == ctx.host_hwnd
+                || hwnd == ctx.desktop_hwnd
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || is_shell_window(hwnd)
+            {
+                return BOOL(1);
+            }
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+
+            if is_window_cloaked(hwnd) {
+                return BOOL(1);
+            }
+
+            let win_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if win_mon != ctx.host_mon {
+                return BOOL(1);
+            }
+
+            if IsZoomed(hwnd).as_bool() {
+                ctx.covered = true;
+                return BOOL(0);
+            }
+
+            let mut win_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_err() {
+                return BOOL(1);
+            }
+
+            let m = ctx.mon_rect;
+            let inter_w = (win_rect.right.min(m.right) - win_rect.left.max(m.left)).max(0) as i64;
+            let inter_h = (win_rect.bottom.min(m.bottom) - win_rect.top.max(m.top)).max(0) as i64;
+            let inter_area = inter_w * inter_h;
+
+            if ctx.mon_area > 0 && inter_area * 100 >= ctx.mon_area * 95 {
+                ctx.covered = true;
+                return BOOL(0);
+            }
+
+            BOOL(1)
+        }
+    }
+
+    unsafe {
+        let host_mon = MonitorFromWindow(host_hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mon_info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(host_mon, &mut mon_info).as_bool() {
+            return false;
+        }
+        let m = mon_info.rcMonitor;
+        let mon_area = ((m.right - m.left).max(0) as i64) * ((m.bottom - m.top).max(0) as i64);
+        if mon_area <= 0 {
+            return false;
+        }
+
+        let mut ctx = CoverCtx {
+            host_hwnd,
+            desktop_hwnd: GetDesktopWindow(),
+            host_mon,
+            mon_rect: m,
+            mon_area,
+            covered: false,
+        };
+        let _ = EnumWindows(Some(enum_cover_proc), LPARAM(&mut ctx as *mut _ as isize));
+        ctx.covered
     }
 }
 

@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const APP_VERSION: &str = "0.2.0";
+const APP_VERSION: &str = "0.2.1";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const DLW_EXE_GZ: &[u8] = include_bytes!("../assets/dlw_payload.bin.gz");

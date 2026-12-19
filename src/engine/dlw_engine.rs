@@ -2,7 +2,8 @@ use crate::engine::d3d_shader::ColorGradePass;
 use crate::model::{MonitorTarget, ScalingMode, WallpaperCustomization};
 use crate::windows_desktop::{
     create_desktop_host_window, destroy_host_window, ensure_desktop_host_attached,
-    resize_desktop_host_window, resolve_target_rect,
+    is_battery_or_power_saver, is_host_monitor_covered, resize_desktop_host_window,
+    resolve_target_rect, trim_process_memory,
 };
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Sender};
@@ -26,15 +27,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
-    IMFMediaEngineClassFactory, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MFARGB,
+    IMFMediaEngineClassFactory, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFShutdown, MFStartup, MFVideoNormalizedRect,
-    MFSTARTUP_NOSOCKET, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
+    MFARGB, MFSTARTUP_NOSOCKET, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
     MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ERROR,
     MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
 };
@@ -301,6 +302,10 @@ impl DlwEngine {
 
                         // 3. Create Flip-Discard DXGI SwapChain directly on the desktop host HWND
                         let dxgi_device: IDXGIDevice = device.cast()?;
+                        // Keep GPU frame queue minimal (1) to minimize Shared GPU memory / system RAM on Intel UHD
+                        if let Ok(dxgi_dev1) = dxgi_device.cast::<IDXGIDevice1>() {
+                            let _ = dxgi_dev1.SetMaximumFrameLatency(1);
+                        }
                         let adapter = dxgi_device.GetAdapter()?;
                         let factory: IDXGIFactory2 = adapter.GetParent()?;
 
@@ -430,15 +435,24 @@ impl DlwEngine {
 
                 let mut custom = initial_custom;
                 let mut paused = false;
+                let mut occluded_paused = false;
+                let mut mf_paused = false;
+                let mut uncovered_since: Option<Instant> = None;
                 let mut force_redraw = false;
                 let mut vid_w = 0u32;
                 let mut vid_h = 0u32;
+                let mut logged_video_info = false;
                 let mut last_resize_check = Instant::now();
                 let mut last_frame_at = Instant::now();
                 let mut last_recover_at = Instant::now();
                 let mut last_device_rebuild_at = Instant::now() - Duration::from_secs(10);
                 let mut transfer_failures: u32 = 0;
                 let mut last_pts: Option<i64> = None;
+                let mut power_saver_active = is_battery_or_power_saver();
+                let mut last_power_check = Instant::now();
+                let mut last_cover_check = Instant::now();
+                let mut battery_frame_toggle = false;
+                trim_process_memory();
                 let border = MFARGB {
                     rgbBlue: 0,
                     rgbGreen: 0,
@@ -453,12 +467,23 @@ impl DlwEngine {
                                 paused = p;
                                 unsafe {
                                     if p {
-                                        let _ = media_engine.Pause();
-                                    } else {
+                                        if !mf_paused {
+                                            let _ = media_engine.Pause();
+                                            mf_paused = true;
+                                        }
+                                        uncovered_since = None;
+                                    } else if !occluded_paused {
+                                        // Only resume if the monitor is NOT covered by a maximized/fullscreen window.
+                                        // Prevents Pause/Play thrashing when a small window (e.g. Task Manager) is
+                                        // foreground above a maximized browser.
+                                        uncovered_since = None;
                                         if media_engine.IsEnded().as_bool() {
                                             let _ = media_engine.SetCurrentTime(0.0);
                                         }
-                                        let _ = media_engine.Play();
+                                        if mf_paused {
+                                            let _ = media_engine.Play();
+                                            mf_paused = false;
+                                        }
                                         last_frame_at = Instant::now();
                                         last_recover_at = Instant::now();
                                     }
@@ -554,7 +579,8 @@ impl DlwEngine {
                     // lock/unlock, sleep/wake, Explorer refresh, and display hotplug cleanly)
                     if display_changed || last_resize_check.elapsed() >= Duration::from_millis(2500) {
                         last_resize_check = Instant::now();
-                        if ensure_desktop_host_attached(hwnd, monitor_target) {
+                        power_saver_active = is_battery_or_power_saver();
+                        if ensure_desktop_host_attached(hwnd, monitor_target) && !paused && !occluded_paused {
                             force_redraw = true;
                         }
                         let new_rect = resolve_target_rect(monitor_target);
@@ -575,13 +601,65 @@ impl DlwEngine {
                                     DXGI_SWAP_CHAIN_FLAG(0),
                                 );
                             }
-                            force_redraw = true;
+                            if !paused && !occluded_paused {
+                                force_redraw = true;
+                            }
                         }
                     }
 
                     if paused && !force_redraw {
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(200));
                         continue;
+                    }
+
+                    // Actively scan Z-order on this monitor for any maximized/fullscreen covering window
+                    // (even when a small window like Task Manager is foreground above a maximized browser)
+                    let cover_interval = if occluded_paused {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+                    if !paused && last_cover_check.elapsed() >= cover_interval {
+                        last_cover_check = Instant::now();
+                        let covered = is_host_monitor_covered(hwnd);
+                        if covered {
+                            uncovered_since = None;
+                            if !occluded_paused {
+                                occluded_paused = true;
+                                if !mf_paused {
+                                    unsafe {
+                                        let _ = media_engine.Pause();
+                                    }
+                                    mf_paused = true;
+                                }
+                            }
+                        } else if occluded_paused {
+                            let since = *uncovered_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_millis(250) {
+                                occluded_paused = false;
+                                uncovered_since = None;
+                                if mf_paused {
+                                    unsafe {
+                                        let _ = media_engine.Play();
+                                    }
+                                    mf_paused = false;
+                                }
+                                last_frame_at = Instant::now();
+                                last_recover_at = Instant::now();
+                                force_redraw = true;
+                            }
+                        }
+                    }
+
+                    // If paused due to covering window or occlusion, sleep without decoding
+                    if occluded_paused && !force_redraw {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+
+                    if last_power_check.elapsed() >= Duration::from_millis(2500) {
+                        last_power_check = Instant::now();
+                        power_saver_active = is_battery_or_power_saver();
                     }
 
                     unsafe {
@@ -589,14 +667,23 @@ impl DlwEngine {
                         if vid_w == 0 && ready {
                             let _ = media_engine
                                 .GetNativeVideoSize(Some(&mut vid_w), Some(&mut vid_h));
-                            if !paused && media_engine.IsPaused().as_bool() {
+                            if !logged_video_info && vid_w > 0 {
+                                logged_video_info = true;
+                                log::info!(
+                                    "DLW video ready: {}x{} | accel=DXVA/D3D11 zero-copy",
+                                    vid_w,
+                                    vid_h
+                                );
+                                trim_process_memory();
+                            }
+                            if !paused && !occluded_paused && media_engine.IsPaused().as_bool() {
                                 let _ = media_engine.Play();
                             }
                         }
 
                         // Self-healing playback watchdog (only when not paused, with safe 4s cooldown
                         // and NO mid-stream SetCurrentTime seek that would cause 4K keyframe stutter)
-                        if !paused && ready && last_recover_at.elapsed() >= Duration::from_secs(4) {
+                        if !paused && !occluded_paused && ready && last_recover_at.elapsed() >= Duration::from_secs(4) {
                             if media_engine.IsEnded().as_bool() {
                                 last_recover_at = Instant::now();
                                 last_frame_at = Instant::now();
@@ -611,10 +698,10 @@ impl DlwEngine {
                             }
                         }
 
-                        // Zero-copy VRAM transfer: strictly check hr == S_OK (ignore S_FALSE!)
-                        // because windows-rs treats S_FALSE as Ok(0), which otherwise triggers
-                        // redundant 4K TransferVideoFrame + Present calls on non-frame ticks.
-                        let tick_pts = if !paused {
+                        // Zero-copy VRAM transfer: let Media Foundation's native PTS clock drive pacing
+                        // (no manual sleep gate against native_frame_interval, which causes jitter/drops at 1.00x).
+                        // Strictly check hr == S_OK (ignore S_FALSE!).
+                        let tick_pts = if !paused && !occluded_paused {
                             let mut pts: i64 = 0;
                             let hr = (media_engine.vtable().OnVideoStreamTick)(
                                 media_engine.as_raw(),
@@ -629,8 +716,20 @@ impl DlwEngine {
                             None
                         };
                         let has_new_frame = tick_pts.is_some() && tick_pts != last_pts;
+                        let is_high_fps = match (tick_pts, last_pts) {
+                            (Some(cur), Some(prev)) => cur.saturating_sub(prev) < 250_000,
+                            _ => false,
+                        };
+                        if has_new_frame && !force_redraw && power_saver_active && is_high_fps {
+                            battery_frame_toggle = !battery_frame_toggle;
+                            if battery_frame_toggle {
+                                last_pts = tick_pts;
+                                last_frame_at = Instant::now();
+                                std::thread::sleep(Duration::from_millis(16));
+                                continue;
+                            }
+                        }
                         if has_new_frame || force_redraw {
-                            let frame_start = Instant::now();
                             force_redraw = false;
                             let mut occluded = false;
                             let mut device_lost = has_error.load(Ordering::Acquire);
@@ -758,23 +857,31 @@ impl DlwEngine {
                                     vid_w = 0;
                                     vid_h = 0;
                                     last_pts = None;
+                                    occluded_paused = false;
+                                    uncovered_since = None;
                                     force_redraw = true;
                                     last_frame_at = Instant::now();
                                     last_recover_at = Instant::now();
                                     if paused {
                                         let _ = media_engine.Pause();
+                                        mf_paused = true;
+                                    } else {
+                                        mf_paused = false;
                                     }
                                 }
                                 continue;
                             }
                             if occluded {
-                                // Desktop is covered by a maximized/fullscreen window: prevent DXGI busy-spin
-                                std::thread::sleep(Duration::from_millis(50));
-                            } else {
-                                let elapsed = frame_start.elapsed();
-                                if elapsed < Duration::from_millis(15) {
-                                    std::thread::sleep(Duration::from_millis(15) - elapsed);
+                                // Desktop is completely covered: pause MF decoding once without redundant calls
+                                if !occluded_paused {
+                                    occluded_paused = true;
+                                    uncovered_since = None;
+                                    if !mf_paused {
+                                        let _ = media_engine.Pause();
+                                        mf_paused = true;
+                                    }
                                 }
+                                std::thread::sleep(Duration::from_millis(200));
                             }
                         } else {
                             std::thread::sleep(Duration::from_millis(16));

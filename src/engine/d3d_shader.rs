@@ -401,8 +401,8 @@ impl ColorGradePass {
                 MaxDepth: 1.0,
             };
 
-            // Reset any state mutated by Media Foundation's internal VideoProcessor on this device
-            ctx.ClearState();
+            // Bind only the states we need instead of ClearState() to avoid
+            // flushing the entire D3D11 pipeline on Intel UHD every frame
             ctx.RSSetState(&self.rasterizer);
             ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
             ctx.RSSetViewports(Some(&[vp]));
