@@ -1802,16 +1802,6 @@ impl DlwAppView {
             let reveal_src = item.source.clone();
             let remove_id = item.id.clone();
 
-            let meta_line = if !item.author.is_empty() {
-                item.author.clone()
-            } else {
-                Path::new(&item.source)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&item.source)
-                    .to_string()
-            };
-
             let thumb_content = if let Some(tp) = thumb_path {
                 img(tp)
                     .w_full()

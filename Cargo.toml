@@ -81,8 +81,7 @@ debug = 0
 # so DLW.exe runs cleanly on other PCs without needing local .hlsl paths
 [profile.fast]
 inherits = "release"
-opt-level = 3
+opt-level = "s"
 lto = "thin"
-codegen-units = 1
 strip = true
-debug = 0
+panic = "abort"

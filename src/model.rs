@@ -56,14 +56,6 @@ impl ScalingMode {
             ScalingMode::Stretch => "Stretch",
         }
     }
-
-    pub fn css_object_fit(&self) -> &'static str {
-        match self {
-            ScalingMode::Fill => "cover",
-            ScalingMode::Fit => "contain",
-            ScalingMode::Stretch => "fill",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

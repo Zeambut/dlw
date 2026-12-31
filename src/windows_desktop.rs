@@ -17,10 +17,6 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
     GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetParent,
@@ -144,51 +140,6 @@ pub fn normalized_cursor_pos() -> (f32, f32) {
     }
 }
 
-/// Returns true if the Windows desktop itself (Progman/WorkerW) currently has focus.
-pub fn is_desktop_focused() -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return false;
-        }
-        let mut buf = [0u16; 64];
-        let len = GetClassNameW(fg, &mut buf);
-        if len > 0 {
-            let name = String::from_utf16_lossy(&buf[..len as usize]);
-            return matches!(name.as_str(), "Progman" | "WorkerW");
-        }
-        false
-    }
-}
-
-/// Returns true if left mouse button is currently pressed while desktop is focused.
-pub fn is_desktop_left_click_down() -> bool {
-    if !is_desktop_focused() {
-        return false;
-    }
-    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
-}
-
-/// Polls printable A-Z / 0-9 / Space key press while desktop is focused.
-pub fn poll_desktop_key() -> Option<char> {
-    if !is_desktop_focused() {
-        return None;
-    }
-    unsafe {
-        for vk in 0x30i32..=0x5A {
-            if (GetAsyncKeyState(vk) as u16 & 0x0001) != 0 {
-                if let Some(c) = char::from_u32(vk as u32) {
-                    return Some(c);
-                }
-            }
-        }
-        if (GetAsyncKeyState(0x20) as u16 & 0x0001) != 0 {
-            return Some(' ');
-        }
-    }
-    None
-}
-
 pub fn is_on_battery() -> bool {
     unsafe {
         let mut status = SYSTEM_POWER_STATUS::default();
@@ -232,21 +183,6 @@ pub fn is_workstation_locked() -> bool {
 
 pub fn is_remote_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
-}
-
-/// Returns seconds since the user's last mouse or keyboard input.
-pub fn idle_duration_secs() -> u32 {
-    unsafe {
-        let mut lii = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if GetLastInputInfo(&mut lii).as_bool() {
-            let now = GetTickCount();
-            return now.wrapping_sub(lii.dwTime) / 1000;
-        }
-        0
-    }
 }
 
 /// Returns true if any process matching `rules` (case-insensitive exe name) is currently running.
@@ -394,13 +330,6 @@ fn resolve_desktop_host_target(spawn_if_needed: bool) -> Result<DesktopHostTarge
         }
 
         Ok(DesktopHostTarget::ClassicWorkerW(progman))
-    }
-}
-
-pub fn find_or_spawn_workerw() -> Result<HWND> {
-    match resolve_desktop_host_target(true)? {
-        DesktopHostTarget::RaisedProgman { progman, .. } => Ok(progman),
-        DesktopHostTarget::ClassicWorkerW(workerw) => Ok(workerw),
     }
 }
 

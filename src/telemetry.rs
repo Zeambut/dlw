@@ -10,7 +10,6 @@ use windows::Win32::System::Threading::GetSystemTimes;
 
 pub struct TelemetryHandle {
     pub data: Arc<Mutex<SystemTelemetry>>,
-    pub enabled: Arc<AtomicBool>,
 }
 
 fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -89,14 +88,10 @@ impl TelemetryHandle {
             })
             .ok();
 
-        Self { data, enabled }
+        Self { data }
     }
 
     pub fn current(&self) -> SystemTelemetry {
         self.data.lock().map(|d| *d).unwrap_or_default()
-    }
-
-    pub fn set_enabled(&self, en: bool) {
-        self.enabled.store(en, Ordering::Relaxed);
     }
 }
